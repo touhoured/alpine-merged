@@ -10,53 +10,52 @@ on:
         required: true
         type: string
 
+concurrency: release-minirootfs
+
 jobs:
   release:
-    runs-on: ubuntu-24.04
+    strategy:
+      max-parallel: 1
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     container: alpine:${{ inputs.alpine_branch || 'latest' }}
     permissions:
       contents: write
     steps:
-      - name: Check Alpine release
+      - name: Build and publish minirootfs
         env:
           REQUESTED_BRANCH: ${{ inputs.alpine_branch }}
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          LATEST_RELEASE: ${{ github.event_name == 'schedule' }}
         run: |
           version=$(cat /etc/alpine-release)
           branch=${version%.*}
           test "${REQUESTED_BRANCH:-$branch}" = "$branch"
+          tag="v$version"
+          archive="alpine-minirootfs-$version-merged-$(apk --print-arch).tar.gz"
+
           apk add --no-cache github-cli
-          published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
-            --jq '.[] | select(.draft | not) | .tag_name')
-          if printf '%s\n' "$published" | grep -Fxq "v$version"; then
-            printf 'Alpine %s is already published.\n' "$version"
-          else
-            printf 'ALPINE_BRANCH=%s\nALPINE_VERSION=%s\n' "$branch" "$version" >> "$GITHUB_ENV"
+          published=$(gh api --paginate "repos/$GH_REPO/releases" \
+            --jq ".[] | select(.draft == false and .tag_name == \"$tag\") | .tag_name, .assets[].name")
+          set -- "$archive" "$archive.sha256" "$archive.sha512"
+          if [ "$(printf '%s\n' "$published" | grep -Fxc -e "$1" -e "$2" -e "$3")" -eq 3 ]; then
+            echo "$archive is already published with checksums."
+            exit 0
           fi
 
-      - name: Install build dependencies
-        if: env.ALPINE_VERSION != ''
-        run: apk add --no-cache abuild fakeroot git tar
-
-      - if: env.ALPINE_VERSION != ''
-        uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-
-      - name: Build minirootfs
-        if: env.ALPINE_VERSION != ''
-        run: |
+          apk add --no-cache abuild fakeroot git tar
+          gh api "repos/$GH_REPO/contents/build.sh?ref=$GITHUB_SHA" \
+            -H 'Accept: application/vnd.github.raw+json' > build.sh
           adduser -D builder
           install -d -o builder dist
-          su -s /bin/sh builder -c "sh build.sh '$ALPINE_BRANCH'"
+          su -s /bin/sh builder -c "sh build.sh '$branch'"
 
-      - name: Publish release assets
-        if: env.ALPINE_VERSION != ''
-        working-directory: dist
-        env:
-          GH_TOKEN: ${{ github.token }}
-          LATEST_RELEASE: ${{ github.event_name == 'schedule' }}
-        run: |
-          archive="alpine-minirootfs-$ALPINE_VERSION-merged-x86_64.tar.gz"
-          gh release create "v$ALPINE_VERSION" "$archive" "$archive.sha256" "$archive.sha512" \
-            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest="$LATEST_RELEASE" --generate-notes
+          cd dist
+          if [ -n "$published" ]; then
+            gh release upload "$tag" "$@" --clobber
+          else
+            gh release create "$tag" "$@" \
+              --target "$GITHUB_SHA" --latest="$LATEST_RELEASE" --generate-notes
+          fi
