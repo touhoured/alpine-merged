@@ -22,8 +22,11 @@ jobs:
     container: alpine:${{ inputs.alpine_branch || 'latest' }}
     permissions:
       contents: write
+    outputs:
+      version: ${{ steps.rootfs.outputs.version }}
     steps:
       - name: Build and publish minirootfs
+        id: rootfs
         env:
           REQUESTED_BRANCH: ${{ inputs.alpine_branch }}
           GH_TOKEN: ${{ github.token }}
@@ -31,6 +34,7 @@ jobs:
           LATEST_RELEASE: ${{ github.event_name == 'schedule' }}
         run: |
           version=$(cat /etc/alpine-release)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           branch=${version%.*}
           test "${REQUESTED_BRANCH:-$branch}" = "$branch"
           tag="v$version"
@@ -59,3 +63,33 @@ jobs:
             gh release create "$tag" "$@" \
               --target "$GITHUB_SHA" --latest="$LATEST_RELEASE" --generate-notes
           fi
+
+  image:
+    needs: release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - name: Publish multi-platform image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          mkdir -p dist
+          archive="alpine-minirootfs-$VERSION-merged"
+          gh release download "v$VERSION" --pattern "$archive-x86_64.tar.gz" --output dist/amd64.tar.gz
+          gh release download "v$VERSION" --pattern "$archive-aarch64.tar.gz" --output dist/arm64.tar.gz
+
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tags=(--tag "$image:$VERSION" --tag "$image:${VERSION%.*}")
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            tags+=(--tag "$image:latest")
+          fi
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx build --file "$GITHUB_WORKSPACE/Containerfile" --platform linux/amd64,linux/arm64 \
+            "${tags[@]}" --push dist
