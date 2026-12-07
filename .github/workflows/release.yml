@@ -1,0 +1,62 @@
+name: Release minirootfs
+
+on:
+  schedule:
+    - cron: '23 5 * * *'
+  workflow_dispatch:
+    inputs:
+      alpine_branch:
+        description: Alpine release branch (for example, 3.23)
+        required: true
+        type: string
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    container: alpine:${{ inputs.alpine_branch || 'latest' }}
+    permissions:
+      contents: write
+    steps:
+      - name: Check Alpine release
+        env:
+          REQUESTED_BRANCH: ${{ inputs.alpine_branch }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(cat /etc/alpine-release)
+          branch=${version%.*}
+          test "${REQUESTED_BRANCH:-$branch}" = "$branch"
+          apk add --no-cache github-cli
+          published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | select(.draft | not) | .tag_name')
+          if printf '%s\n' "$published" | grep -Fxq "v$version"; then
+            printf 'Alpine %s is already published.\n' "$version"
+          else
+            printf 'ALPINE_BRANCH=%s\nALPINE_VERSION=%s\n' "$branch" "$version" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install build dependencies
+        if: env.ALPINE_VERSION != ''
+        run: apk add --no-cache abuild fakeroot git tar
+
+      - if: env.ALPINE_VERSION != ''
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build minirootfs
+        if: env.ALPINE_VERSION != ''
+        run: |
+          adduser -D builder
+          install -d -o builder dist
+          su -s /bin/sh builder -c "sh build.sh '$ALPINE_BRANCH'"
+
+      - name: Publish release assets
+        if: env.ALPINE_VERSION != ''
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LATEST_RELEASE: ${{ github.event_name == 'schedule' }}
+        run: |
+          archive="alpine-minirootfs-$ALPINE_VERSION-merged-x86_64.tar.gz"
+          gh release create "v$ALPINE_VERSION" "$archive" "$archive.sha256" "$archive.sha512" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest="$LATEST_RELEASE" --generate-notes
